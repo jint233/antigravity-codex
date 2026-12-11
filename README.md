@@ -17,8 +17,8 @@ Provides two focused skills backed by a single quota-aware Node.js runner:
   - Remaining `>= 20%` (default): `gpt-6.2-sol` (`high`)
   - Remaining `< 20%`: `gpt-6.1-terra` (`max`)
   - Retries once with the lower-quota model on a confirmed API rate limit when the request can be replayed safely. Write-mode retries require no observed tool or edit activity and a fixed session selection. An explicit `-m` / `--model` disables model fallback.
-- **Full Background Observability**: Streams both the exact raw invocation record (`Command` + full UTF-8 `STDIN PROMPT`) and Codex's real-time output to the background task log without cluttering the main chat reply.
-  - Use `--redact-prompt` or `CODEX_LOG_PROMPT=0` to show only the prompt's character count and any prompt file path in wrapper logs. Codex's live output is forwarded as emitted.
+- **Full Background Observability**: Streams invocation metadata (`Command`, `PromptFile`, model/quota) and Codex's real-time output verbatim to the background task log (without duplicating stdin prompts in the wrapper header or cluttering the main chat reply).
+  - Use `--redact-prompt` or `CODEX_LOG_PROMPT=0` to redact positional prompts in wrapper `Command` logs. Codex's live output is always forwarded verbatim.
   - With `--json` (supported by `do`, `exec`, and `exec review`, not top-level `review`), the wrapper writes invocation and completion logs to stderr so stdout contains Codex's JSONL events.
 
 ## Prerequisites
@@ -76,7 +76,7 @@ All defaults can be customized via environment variables without editing any plu
 | `CODEX_HIGH_EFFORT` | `high` | Reasoning effort for primary model |
 | `CODEX_LOW_MODEL` | `gpt-6.1-terra` | Fallback model when remaining quota `< threshold` or on `429` |
 | `CODEX_LOW_EFFORT` | `max` | Reasoning effort for fallback model |
-| `CODEX_LOG_PROMPT` | `1` | Set to `0` to log the prompt length and file path in place of the prompt body |
+| `CODEX_LOG_PROMPT` | `1` | Set to `0` to redact positional prompts in wrapper `Command` logs |
 
 ## Quick Test (Dry Run)
 

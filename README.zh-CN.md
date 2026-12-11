@@ -17,8 +17,8 @@
   - 剩余配额 `>= 20%`（默认）：使用 `gpt-6.2-sol`（`high`）
   - 剩余配额 `< 20%`：自动切换至 `gpt-6.1-terra`（`max`）
   - 遇到明确的 API 限流（429）且可安全重放时自动降级重试一次；写模式下若已检测到工具/编辑副作用、`--worktree`、持久化 `fork` 或 `--resume-last` 则停止自动重试并提示核查改动；显式指定 `-m` / `--model` 时不触发自动模型降级。
-- **后台进程完整可观测**：将原始调用记录（`Command` + 完整 UTF-8 `STDIN PROMPT`）与 Codex 实时执行输出流式打印到后台任务日志中，保持主对话简洁。
-  - 传入 `--redact-prompt` 或设置 `CODEX_LOG_PROMPT=0` 可在包装器日志中脱敏提示词正文（仅显示字符数与提示词文件路径）；Codex 自身的实时输出保持原样转发。
+- **后台进程完整可观测**：将调用元信息（`Command`、`PromptFile`、模型与配额）以及 Codex 实时执行输出原样流式打印到后台任务日志中（不在包装器头部重复打印 stdin 提示词，也不污染主对话）。
+  - 传入 `--redact-prompt` 或设置 `CODEX_LOG_PROMPT=0` 可在包装器 `Command` 日志中脱敏位置提示词；Codex 自身的实时输出始终原样转发。
   - 在支持 JSONL 的子命令（`do`、`exec`、`exec review`；顶层 `review` 不支持 `--json`）中传入 `--json` 时，包装器日志自动分流至 `stderr`，保证 `stdout` 为纯净 JSONL。
 
 ## 环境要求
@@ -76,7 +76,7 @@ agy plugin install ./antigravity-codex
 | `CODEX_HIGH_EFFORT` | `high` | 主模型的推理强度（`model_reasoning_effort`） |
 | `CODEX_LOW_MODEL` | `gpt-6.1-terra` | 剩余配额 `< 阈值` 或触发 429 降级时使用的备用模型 |
 | `CODEX_LOW_EFFORT` | `max` | 备用模型的推理强度 |
-| `CODEX_LOG_PROMPT` | `1` | 设为 `0` 时在包装器日志中脱敏提示词正文，仅保留长度与文件路径 |
+| `CODEX_LOG_PROMPT` | `1` | 设为 `0` 时在包装器 `Command` 日志中脱敏位置提示词 |
 
 ## 快速自检（Dry Run 与单测）
 

@@ -73,10 +73,10 @@ Let `<runner>` be the resolved path to `../../scripts/invoke-codex.mjs`:
 - **Background Process Visibility (Required)**:
   - Run `invoke-codex.mjs` directly as its own command call (prefer a short `WaitMsBeforeAsync` such as `500`–`1000` ms on real tasks so it stays visible as a live background task).
   - **Never silence, hide, or redirect stdout/stderr**. The runner automatically prints:
-    1. The full raw Codex invocation record (`Timestamp`, `WorkDir`, `Binary`, `Model`, `Quota`, exact `Command` line, `PromptFile`, and complete `STDIN PROMPT`).
-    2. Codex's live streamed execution output (`LIVE OUTPUT`) and completion footer (`FINISHED` with exit code and elapsed seconds).
+    1. The invocation metadata (`Timestamp`, `WorkDir`, `Binary`, `Model`, `Quota`, exact `Command` line, and `PromptFile` when used).
+    2. Codex's verbatim live streamed execution output (`LIVE OUTPUT`, including Codex's own `user` prompt echo once) and completion footer (`FINISHED` with exit code and elapsed seconds).
   - **Keep the main chat concise**: do NOT paste the raw Codex invocation log or raw streaming transcript into the main conversation reply; the user inspects raw records in the background process output, while the main reply only summarizes changes, diff inspection, and verification results.
-- By default, the runner logs the full stdin prompt. Pass `--redact-prompt` or set `CODEX_LOG_PROMPT=0` to log its character count and any prompt file path. Codex's live output is forwarded as emitted. With `--json`, wrapper logs go to stderr.
+- Pass `--redact-prompt` or set `CODEX_LOG_PROMPT=0` to redact positional prompts in wrapper `Command` logs. Codex's live output is forwarded verbatim. With `--json`, wrapper logs go to stderr.
 - Extra `codex exec` flags (such as `-i <image>`, `--add-dir <dir>`, `--skip-git-repo-check`, `--ephemeral`) can be passed directly at the end of the command.
 - Wait for Codex to complete before inspecting the workspace, and record the model, reasoning effort, and remaining quota printed by the runner.
 

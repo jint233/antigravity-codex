@@ -9,7 +9,7 @@
  *   - Remaining <  threshold:               low-quota model  (default `gpt-6.1-terra`, effort `max`).
  *   - Automatic one-time fallback on confirmed API rate limits when the call can be replayed safely.
  * - Supports `review`, `do` (ergonomic `exec`), and raw `exec` / `exec resume` with UTF-8 stdin prompt piping.
- * - Prints structured raw invocation records (`INVOCATION` + `STDIN PROMPT`) and real-time streamed Codex output
+ * - Prints structured invocation metadata (`INVOCATION`) and real-time streamed Codex output
  *   (`LIVE OUTPUT` + `FINISHED`) directly to stdout/stderr for full background-process observability.
  */
 
@@ -92,7 +92,7 @@ Wrapper options:
   --low-model <model>     Low-quota model (default: env CODEX_LOW_MODEL or gpt-6.1-terra)
   --low-effort <effort>   Low-quota reasoning effort (default: env CODEX_LOW_EFFORT or max)
   --dry-run               Print resolved binary, quota, model, and planned args as JSON
-  --redact-prompt         Log prompt length and file path only (also CODEX_LOG_PROMPT=0)
+  --redact-prompt         Redact positional prompts in wrapper logs (also CODEX_LOG_PROMPT=0)
   --help, -h              Show this help (when no subcommand is specified)
 `;
   process.stdout.write(text);
@@ -458,20 +458,26 @@ function resolveCodexBinary() {
     }
   } else if (IS_WIN) {
     try {
-      const res = spawnSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "(Get-AppxPackage OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1).InstallLocation",
-        ],
-        { encoding: "utf8", timeout: 3000, windowsHide: true }
-      );
-      const installDir = (res.stdout || "").trim();
-      if (installDir) {
-        const appxBin = path.join(installDir, "app", "resources", "codex.exe");
-        if (isExecutableFile(appxBin)) return nativeCommand(appxBin);
+      const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+      const psPath = systemRoot
+        ? path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        : "";
+      if (psPath && isExecutableFile(psPath)) {
+        const res = spawnSync(
+          psPath,
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-AppxPackage OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1).InstallLocation",
+          ],
+          { encoding: "utf8", timeout: 3000, windowsHide: true }
+        );
+        const installDir = (res.stdout || "").trim();
+        if (installDir) {
+          const appxBin = path.join(installDir, "app", "resources", "codex.exe");
+          if (isExecutableFile(appxBin)) return nativeCommand(appxBin);
+        }
       }
     } catch {
       // Ignore Appx lookup errors
@@ -591,30 +597,70 @@ function scanLatestQuotaInFile(filePath) {
   try {
     fd = fs.openSync(filePath, "r");
   } catch {
-    return null;
+    return { ok: false, record: null };
   }
   const chunkSize = 64 * 1024;
+  const maxTrackedLineBytes = 256 * 1024;
   const buffer = Buffer.allocUnsafe(chunkSize);
   const decoder = new StringDecoder("utf8");
-  let partial = "";
+  let pendingChunks = [];
+  let pendingLen = 0;
+  let pendingHasRateLimits = false;
+  let skipLine = false;
   let best = null;
-  const handleLine = (line) => {
-    const rec = extractRawQuotaRecord(line);
-    if (rec && isNewerTimestamp(rec.key, best?.key)) best = rec;
+  let completed = false;
+
+  const finishLine = (tailSegment) => {
+    if (!skipLine) {
+      if (tailSegment) {
+        pendingChunks.push(tailSegment);
+        if (!pendingHasRateLimits && tailSegment.includes('"rate_limits"')) pendingHasRateLimits = true;
+      }
+      if (pendingHasRateLimits && pendingChunks.length > 0) {
+        const line = pendingChunks.length === 1 ? pendingChunks[0] : pendingChunks.join("");
+        const rec = extractRawQuotaRecord(line);
+        if (rec && isNewerTimestamp(rec.key, best?.key)) best = rec;
+      }
+    }
+    pendingChunks = [];
+    pendingLen = 0;
+    pendingHasRateLimits = false;
+    skipLine = false;
   };
+
+  const appendPartial = (segment) => {
+    if (!segment || skipLine) return;
+    if (!pendingHasRateLimits && segment.includes('"rate_limits"')) pendingHasRateLimits = true;
+    pendingLen += segment.length;
+    if (!pendingHasRateLimits && pendingLen > maxTrackedLineBytes) {
+      pendingChunks = [];
+      skipLine = true;
+      return;
+    }
+    pendingChunks.push(segment);
+  };
+
   try {
     while (true) {
       const bytesRead = fs.readSync(fd, buffer, 0, chunkSize, null);
       if (bytesRead === 0) break;
       const text = decoder.write(buffer.subarray(0, bytesRead));
-      const lines = (partial + text).split(/\r?\n/);
-      partial = lines.pop() || "";
-      for (const line of lines) handleLine(line);
+      let start = 0;
+      while (true) {
+        const nl = text.indexOf("\n", start);
+        if (nl === -1) break;
+        const segment = text.slice(start, nl).replace(/\r$/, "");
+        finishLine(segment);
+        start = nl + 1;
+      }
+      if (start < text.length) appendPartial(text.slice(start));
     }
-    const tail = partial + decoder.end();
-    if (tail) handleLine(tail);
+    const tail = decoder.end();
+    if (tail) appendPartial(tail);
+    if (pendingChunks.length > 0 || skipLine) finishLine("");
+    completed = true;
   } catch {
-    return best;
+    completed = false;
   } finally {
     try {
       fs.closeSync(fd);
@@ -622,56 +668,83 @@ function scanLatestQuotaInFile(filePath) {
       // Ignore close errors
     }
   }
-  return best;
+  return { ok: completed, record: completed ? best : null };
+}
+
+function getPrivateCacheDir() {
+  if (IS_WIN) {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(localAppData, "antigravity-codex");
+  }
+  const xdgCache = process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
+  return path.join(xdgCache, "antigravity-codex");
 }
 
 function getQuotaCachePath(sessionsDir) {
   const hash = crypto.createHash("sha256").update(path.resolve(sessionsDir)).digest("hex").slice(0, 16);
-  return path.join(os.tmpdir(), `antigravity-codex-quota-${hash}.json`);
+  return path.join(getPrivateCacheDir(), `quota-cache-${hash}.json`);
 }
 
 function loadQuotaCache(cachePath) {
   try {
+    const st = fs.lstatSync(cachePath);
+    if (!st.isFile()) return {};
     const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
     if (parsed && parsed.version === 1 && parsed.files && typeof parsed.files === "object") {
       return parsed.files;
     }
   } catch {
-    // Missing or corrupt cache; rebuild cleanly.
+    // Missing, non-regular, or corrupt cache; rebuild cleanly.
   }
   return {};
 }
 
 function saveQuotaCache(cachePath, files) {
-  const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  const dir = path.dirname(cachePath);
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const tmpPath = path.join(dir, `.quota-cache-${process.pid}-${nonce}.tmp`);
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, files }), "utf8");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, files }), { encoding: "utf8", flag: "wx", mode: 0o600 });
     fs.renameSync(tmpPath, cachePath);
   } catch {
     try {
       fs.rmSync(tmpPath, { force: true });
     } catch {
-      // Best-effort cache write; ignore read-only tmpdir errors.
+      // Best-effort cache write; ignore read-only cache dir errors.
     }
   }
 }
 
+function windowResetAfterSnapshot(window, snapshotUnix, nowUnix) {
+  const reset = parseFiniteNumber(window?.resets_at);
+  return reset !== null && reset > 0 && reset <= nowUnix && (snapshotUnix === null || reset > snapshotUnix);
+}
+
 function evaluateQuotaRecord(record, sourceFile, nowUnix) {
   if (!record) return null;
+  const snapshotMs = Date.parse(record.timestamp);
+  const snapshotUnix = Number.isFinite(snapshotMs) ? Math.floor(snapshotMs / 1000) : null;
   const primary = remainingQuota(record.primary, nowUnix);
   const secondary = remainingQuota(record.secondary, nowUnix);
   const remaining = [primary, secondary].filter((value) => value !== null);
-  const anyWindowExpired = windowExpired(record.primary, nowUnix) || windowExpired(record.secondary, nowUnix);
+
   let reached = typeof record.reached === "string" && record.reached ? record.reached : null;
-  if ((reached === "primary" || reached === "secondary") && windowExpired(record[reached], nowUnix)) {
+  if ((reached === "primary" || reached === "secondary") && windowResetAfterSnapshot(record[reached], snapshotUnix, nowUnix)) {
     reached = null;
-  } else if (
-    reached === "rate_limit_reached" &&
-    anyWindowExpired &&
-    remaining.length > 0 &&
-    remaining.every((value) => value > 0)
-  ) {
-    reached = null;
+  } else if (reached === "rate_limit_reached") {
+    const windows = [record.primary, record.secondary].filter(Boolean);
+    const exhaustedWindows = windows.filter((win) => {
+      const used = parseFiniteNumber(win?.used_percent);
+      return used !== null && used >= 100;
+    });
+    if (
+      exhaustedWindows.length > 0 &&
+      exhaustedWindows.every((win) => windowResetAfterSnapshot(win, snapshotUnix, nowUnix)) &&
+      remaining.every((value) => value > 0)
+    ) {
+      reached = null;
+    }
   }
   if (remaining.length === 0 && !reached) return null;
   return {
@@ -692,7 +765,7 @@ function getLatestCodexQuota() {
   const cachedFiles = loadQuotaCache(cachePath);
   const nextCache = {};
   let cacheDirty = false;
-  let seenCount = 0;
+  let cachedCount = 0;
 
   let bestRecord = null;
   let bestSourceFile = "";
@@ -704,17 +777,21 @@ function getLatestCodexQuota() {
     } catch {
       continue;
     }
-    seenCount++;
-    const key = IS_WIN ? file.toLowerCase() : file;
+    const key = path.resolve(file);
     const hit = cachedFiles[key];
-    let record;
+    let record = null;
     if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
       record = hit.record;
       nextCache[key] = hit;
+      cachedCount++;
     } else {
-      record = scanLatestQuotaInFile(file);
-      nextCache[key] = { size: st.size, mtimeMs: st.mtimeMs, record };
-      cacheDirty = true;
+      const scanned = scanLatestQuotaInFile(file);
+      if (scanned.ok) {
+        record = scanned.record;
+        nextCache[key] = { size: st.size, mtimeMs: st.mtimeMs, record };
+        cachedCount++;
+        cacheDirty = true;
+      }
     }
     if (record && isNewerTimestamp(record.key, bestRecord?.key)) {
       bestRecord = record;
@@ -722,8 +799,8 @@ function getLatestCodexQuota() {
     }
   }
 
-  if (Object.keys(cachedFiles).length !== seenCount) cacheDirty = true;
-  if (cacheDirty && (seenCount > 0 || Object.keys(cachedFiles).length > 0)) {
+  if (Object.keys(cachedFiles).length !== cachedCount) cacheDirty = true;
+  if (cacheDirty && (cachedCount > 0 || Object.keys(cachedFiles).length > 0)) {
     saveQuotaCache(cachePath, nextCache);
   }
 
@@ -824,8 +901,9 @@ function buildEffectivePlan(mode, opts, passthrough) {
   const orderedArgs = literalSession
     ? [...args.filter((arg) => arg.name && arg.name !== "--"), { args: ["--", opts.sessionId] }, ...operands]
     : args;
+  const translateReviewScopes = (review || nativeSubcommand === "review") && stdinPrompt !== null;
   for (const arg of orderedArgs) {
-    if (review && stdinPrompt !== null) {
+    if (translateReviewScopes) {
       if (arg.name === "--uncommitted") {
         scope.push("Review scope: all uncommitted changes (staged, unstaged, and untracked files via git status / git diff).");
         continue;
@@ -838,6 +916,13 @@ function buildEffectivePlan(mode, opts, passthrough) {
         scope.push(`Review scope: changes introduced by commit ${arg.value} (inspect via git show ${arg.value}).`);
         continue;
       }
+    }
+    // Top-level `codex review` rejects `-m`/`--model`; translate to `-c` config overrides.
+    if (review && arg.name === "--model") {
+      const translated = ["-c", `model=${JSON.stringify(arg.value)}`, "-c", `review_model=${JSON.stringify(arg.value)}`];
+      codexArgs.push(...translated);
+      logArgs.push(...translated);
+      continue;
     }
     codexArgs.push(...arg.args);
     const redact = opts.redactPrompt && prompts.includes(arg) && arg.positional !== "-";
@@ -855,9 +940,25 @@ function buildEffectivePlan(mode, opts, passthrough) {
     }
   }
 
-  const explicitModel = args.filter((arg) => arg.name === "--model").at(-1)?.value;
-  const configuredEffort = args.filter((arg) => arg.name === "--config" &&
-    /^model_reasoning_effort\s*=/.test(arg.value)).at(-1)?.value.split("=").slice(1).join("=").trim();
+  const unquoteToml = (raw) => {
+    const trimmed = raw.trim();
+    if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+      return trimmed.slice(1, -1);
+    }
+    return trimmed;
+  };
+  const parseConfigOverride = (keyPattern) => {
+    const match = args.filter((arg) => arg.name === "--config" && keyPattern.test(arg.value)).at(-1);
+    if (!match) return undefined;
+    return unquoteToml(match.value.split("=").slice(1).join("="));
+  };
+  const isReviewCommand = review || nativeSubcommand === "review";
+  const explicitFlagModel = args.filter((arg) => arg.name === "--model").at(-1)?.value;
+  const configuredModel = isReviewCommand
+    ? (parseConfigOverride(/^review_model\s*=/) ?? parseConfigOverride(/^model\s*=/))
+    : parseConfigOverride(/^model\s*=/);
+  const explicitModel = explicitFlagModel ?? configuredModel;
+  const configuredEffort = parseConfigOverride(/^model_reasoning_effort\s*=/);
   const json = args.some((arg) => arg.name === "--json");
   if (review && json) {
     throw new Error("--json is not supported by top-level codex review; use exec --json or exec review --json instead.");
@@ -908,8 +1009,11 @@ function hasLimitMessage(value) {
 function outputSignals(plan) {
   const signals = { rateLimited: false, sideEffects: false };
   const prompts = [plan.stdinPrompt, ...plan.positionalPrompts].filter((text) => text !== null);
-  const echoLines = new Set(prompts.flatMap((prompt) => prompt.split(/\r?\n/).map((line) => line.trim())));
-  let unknownPromptEcho = false;
+  const expectedPromptLines = prompts.length > 0
+    ? prompts.join("\n").replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n").map((line) => line.trim())
+    : [];
+  let inPromptEcho = false;
+  let echoIdx = 0;
 
   function inspectJson(line) {
     let event;
@@ -939,139 +1043,57 @@ function outputSignals(plan) {
       inspectJson(line);
       return;
     }
-    if (stderr && line === "user" && prompts.length === 0) {
-      unknownPromptEcho = true;
+    if (stderr && !inPromptEcho && line === "user") {
+      inPromptEcho = true;
+      echoIdx = 0;
       return;
     }
-    if (stderr && /^(?:mcp startup:|codex$)/.test(line)) unknownPromptEcho = false;
-    if (stderr && unknownPromptEcho) return;
+    if (stderr && inPromptEcho) {
+      if (expectedPromptLines.length > 0) {
+        while (echoIdx < expectedPromptLines.length && expectedPromptLines[echoIdx] === "") echoIdx++;
+        if (echoIdx < expectedPromptLines.length && line === expectedPromptLines[echoIdx]) {
+          echoIdx++;
+          if (echoIdx >= expectedPromptLines.length) inPromptEcho = false;
+          return;
+        }
+        inPromptEcho = false;
+      } else {
+        if (/^(?:mcp startup:|codex$|warning:|exec(?:\s|$))/i.test(line)) {
+          inPromptEcho = false;
+        } else {
+          return;
+        }
+      }
+    }
     if (TOOL_ACTIVITY.some((pattern) => pattern.test(line))) signals.sideEffects = true;
-    if (echoLines.has(line)) return;
     // In the human-readable CLI, stdout carries the final agent message.
     if (stderr && (DIAGNOSTIC_PREFIX.test(line) || STANDALONE_LIMIT.test(line)) && hasLimitMessage(line)) {
       signals.rateLimited = true;
     }
   }
 
-  const expectedEchoLines = !plan.json && plan.stdinPrompt !== null && plan.positionalPrompts.length === 0
-    ? plan.stdinPrompt.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n")
-    : [];
-  const suppressStderrEcho = expectedEchoLines.length > 0 && !(expectedEchoLines.length === 1 && expectedEchoLines[0] === "");
-
   function watch(input, output, stderr) {
     const decoder = new StringDecoder("utf8");
-    const filterEcho = stderr && suppressStderrEcho;
     let partial = "";
     let oversized = false;
-    let echoState = filterEcho ? "idle" : "done";
-    let buffered = [];
-    let matchIdx = 0;
-
-    function writeOut(chunk, final = false) {
-      if (chunk && !output.write(chunk) && !final) {
+    function forward(text, final = false) {
+      if (text && !output.write(text) && !final) {
         input.pause();
         output.once("drain", () => input.resume());
       }
-    }
-
-    function flushBuffered(final = false) {
-      for (const line of buffered) {
-        inspectLine(line, stderr);
-        writeOut(line, final);
-      }
-      buffered = [];
-    }
-
-    function emitFilteredLine(rawLine, withNewline, final = false) {
-      const rendered = withNewline ? `${rawLine}\n` : rawLine;
-      if (echoState === "trim_trailing_blank") {
-        echoState = "done";
-        if (withNewline && stripVTControlCharacters(rawLine).replace(/\r$/, "") === "") {
-          return;
-        }
-      }
-      if (echoState === "idle") {
-        if (withNewline && stripVTControlCharacters(rawLine).trim() === "user") {
-          echoState = "matching";
-          buffered = [rendered];
-          matchIdx = 0;
-          return;
-        }
-        inspectLine(rawLine, stderr);
-        writeOut(rendered, final);
-        return;
-      }
-      if (echoState === "matching") {
-        const normalized = stripVTControlCharacters(rawLine).replace(/\r$/, "");
-        if (normalized === expectedEchoLines[matchIdx]) {
-          buffered.push(rendered);
-          matchIdx++;
-          if (matchIdx === expectedEchoLines.length) {
-            buffered = [];
-            echoState = "trim_trailing_blank";
-          }
-          return;
-        }
-        echoState = "done";
-        flushBuffered(final);
-      }
-      inspectLine(rawLine, stderr);
-      writeOut(rendered, final);
-    }
-
-    function forward(text, final = false) {
-      if (!filterEcho) {
-        writeOut(text, final);
-        const lines = (partial + text).split("\n");
-        partial = lines.pop();
-        for (const line of lines) {
-          if (!oversized) inspectLine(line, stderr);
-          oversized = false;
-        }
-        if (partial.length > 64 * 1024) {
-          // A truncated event cannot establish that no tool ran.
-          signals.sideEffects = true;
-          partial = "";
-          oversized = true;
-        }
-        if (final && !oversized) inspectLine(partial, stderr);
-        return;
-      }
-
       const lines = (partial + text).split("\n");
       partial = lines.pop();
       for (const line of lines) {
-        if (oversized) {
-          writeOut(`${line}\n`, final);
-          oversized = false;
-        } else {
-          emitFilteredLine(line, true, final);
-        }
+        if (!oversized) inspectLine(line, stderr);
+        oversized = false;
       }
       if (partial.length > 64 * 1024) {
         // A truncated event cannot establish that no tool ran.
         signals.sideEffects = true;
-        if (echoState === "matching") {
-          echoState = "done";
-          flushBuffered(final);
-        } else if (echoState === "trim_trailing_blank") {
-          echoState = "done";
-        }
-        writeOut(partial, final);
         partial = "";
         oversized = true;
       }
-      if (final) {
-        if (partial) {
-          if (oversized) writeOut(partial, true);
-          else emitFilteredLine(partial, false, true);
-          partial = "";
-        }
-        if (echoState === "matching") {
-          echoState = "done";
-          flushBuffered(true);
-        }
-      }
+      if (final && !oversized) inspectLine(partial, stderr);
     }
     input.on("data", (buffer) => forward(decoder.write(buffer)));
     input.on("end", () => forward(decoder.end(), true));
@@ -1080,7 +1102,7 @@ function outputSignals(plan) {
   return { signals, watch };
 }
 
-function invokeCodexOnce({ command, version, plan, selection, logTag, reason, redactPrompt }) {
+function invokeCodexOnce({ command, version, plan, selection, logTag, reason }) {
   return new Promise((resolve, reject) => {
     const { model, effort, tier } = selection;
     const { stdinPrompt, resolvedPromptFile, explicitModel, configuredEffort } = plan;
@@ -1103,17 +1125,15 @@ function invokeCodexOnce({ command, version, plan, selection, logTag, reason, re
       `Command   : ${logCommand.map(formatArgForLog).join(" ")}`,
     ];
     if (resolvedPromptFile) headerLines.push(`PromptFile: ${resolvedPromptFile}`);
-    if (stdinPrompt !== null) {
-      headerLines.push(`---------------- [${logTag}] STDIN PROMPT --------------`);
-      headerLines.push(redactPrompt ? redactedPrompt(stdinPrompt) : stdinPrompt);
-    }
     headerLines.push(`---------------- [${logTag}] LIVE OUTPUT ---------------`);
     logStream.write(`${headerLines.join("\n")}\n`);
 
+    // Do not pass windowsHide: true here: on Windows it detaches from the parent UTF-8 (65001)
+    // console so nested pwsh/tool subprocesses fall back to the OEM codepage (e.g. CP936) and mojibake UTF-8.
     const child = spawn(command.file, [...command.args, ...fullArgs], {
       cwd: workDir,
       stdio: [stdinPrompt !== null ? "pipe" : "inherit", "pipe", "pipe"],
-      windowsHide: true,
+      env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", ...process.env },
     });
     const { signals, watch } = outputSignals(plan);
     watch(child.stdout, process.stdout, false);
@@ -1197,7 +1217,7 @@ async function main() {
 
   const logTag = `codex-${plan.codexArgs[0]}`;
   const invoke = (selected) => invokeCodexOnce({
-    command, version, plan, selection: selected, logTag, reason, redactPrompt: opts.redactPrompt,
+    command, version, plan, selection: selected, logTag, reason,
   });
   const warnIfPartial = (result) => {
     const unsafe = plan.startupWrites || (!plan.readOnly && (result.sideEffects || plan.resumeLast));

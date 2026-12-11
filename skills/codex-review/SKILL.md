@@ -31,7 +31,7 @@ The runner [invoke-codex.mjs](../../scripts/invoke-codex.mjs) works across Windo
   - **High quota (remaining `>= 20%`, default)**: uses `gpt-6.2-sol` (`model_reasoning_effort = "high"`), overridable via `CODEX_HIGH_MODEL` / `CODEX_HIGH_EFFORT` or `--high-model` / `--high-effort`.
   - **Low quota (remaining `< 20%`)**: switches to `gpt-6.1-terra` (`model_reasoning_effort = "max"`), overridable via `CODEX_LOW_MODEL` / `CODEX_LOW_EFFORT` or `--low-model` / `--low-effort`.
   - Threshold is overridable via `CODEX_QUOTA_THRESHOLD` or `--threshold`.
-- **Runtime fallback** retries once with the low-quota model on a confirmed API rate limit when the prompt can be replayed. An explicit `-m` / `--model` disables model fallback.
+- **Runtime fallback** retries once with the low-quota model on a confirmed API rate limit when the prompt can be replayed. An explicit `-m` / `--model` (translated to `-c` for top-level `review`) or `-c model=...` / `-c review_model=...` disables model fallback.
 
 ### Common Invocations
 
@@ -69,9 +69,9 @@ Let `<runner>` be the resolved path to `../../scripts/invoke-codex.mjs`:
 ### Execution & Logging Notes
 - `codex` requires network access to reach the model API (run outside network-isolated sandboxes when executing a real review).
 - **Background Process Visibility**: Run `invoke-codex.mjs` directly without silencing or redirecting stdout/stderr (prefer backgrounding via a short `WaitMsBeforeAsync` on real runs) so the background task log always shows:
-  1. The full raw Codex invocation record (`INVOCATION` + `Command` + `STDIN PROMPT`).
-  2. Codex's live streamed output (`LIVE OUTPUT` + `FINISHED`).
-- By default, the runner logs the full stdin prompt. Pass `--redact-prompt` or set `CODEX_LOG_PROMPT=0` to log its character count and any prompt file path. Codex's live output is forwarded as emitted. When using `exec --json` or `exec review --json` (top-level `review` does not accept `--json`), wrapper logs go to stderr.
+  1. The invocation metadata (`INVOCATION` + `Command` + `PromptFile`).
+  2. Codex's verbatim live streamed output (`LIVE OUTPUT` + `FINISHED`).
+- Pass `--redact-prompt` or set `CODEX_LOG_PROMPT=0` to redact positional prompts in wrapper `Command` logs. Codex's live output is forwarded verbatim. When using `exec --json` or `exec review --json` (top-level `review` does not accept `--json`), wrapper logs go to stderr.
 - **Keep the main conversation concise**: do NOT paste raw Codex logs into the main chat reply; summarize verified findings, metadata (model, reasoning effort, quota), and fixes.
 - If `codex review` fails because there are no uncommitted changes, inform the user and offer to review `--base main` or the latest commit (`--commit HEAD`).
 

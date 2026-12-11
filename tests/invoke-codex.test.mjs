@@ -83,6 +83,8 @@ function run(args, { env = {}, input, high = {}, low = {} } = {}) {
       ...(!windows && { PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter) }),
       CODEX_BIN: fakeBin,
       CODEX_HOME: path.join(fixtures, "empty-home"),
+      LOCALAPPDATA: path.join(fixtures, "cache-root"),
+      XDG_CACHE_HOME: path.join(fixtures, "cache-root"),
       CODEX_LOG_PROMPT: "1",
       CODEX_QUOTA_THRESHOLD: "20",
       CODEX_HIGH_MODEL: "high-test",
@@ -243,6 +245,11 @@ test("review keeps native scopes, and translates both scope spellings for a wrap
     assert.match(stdin, expected);
     assert.ok(stdin.endsWith("\n\n文件中的评审范围\n\n更多约束"));
   }
+  const execReview = inspect(["exec", "review", "--json", "--base", "main", "--prompt", "检查变更"]);
+  assert.deepEqual(execReview.args.slice(-3), ["review", "--json", "-"]);
+  assert.equal(execReview.args.includes("--base"), false);
+  assert.match(execReview.stdin, /base branch 'main'/);
+  assert.ok(execReview.stdin.endsWith("\n\n检查变更"));
 });
 
 function quotaSnapshot(home, filename, records) {
@@ -255,30 +262,35 @@ function snapshot(rateLimits, timestamp = "2030-01-02T03:04:05.123Z") {
   return { timestamp, payload: { rate_limits: rateLimits } };
 }
 
-test("expired window limits clear (including rate_limit_reached); workspace/account limits remain active", () => {
+test("expired window limits clear only when reset occurs after snapshot; workspace/account limits remain active", () => {
   const home = path.join(fixtures, "expired-quota");
   const now = Math.floor(Date.now() / 1000);
-  const expiredWindow = { used_percent: 100, resets_at: now - 60 };
+  const snapBeforeReset = new Date((now - 120) * 1000).toISOString();
+  const snapAfterOldReset = new Date((now - 20) * 1000).toISOString();
+  const resetAfterSnap = { used_percent: 100, resets_at: now - 60 };
+  const resetBeforeSnap = { used_percent: 35, resets_at: now - 60 };
   const activeWindow = { used_percent: 25, resets_at: now + 3600 };
   const options = { env: { CODEX_HOME: home } };
   for (const limits of [
-    { primary: expiredWindow, rate_limit_reached_type: "primary" },
-    { secondary: expiredWindow, rate_limit_reached_type: "secondary" },
-    { primary: expiredWindow, secondary: activeWindow, rate_limit_reached_type: "rate_limit_reached" },
+    { primary: resetAfterSnap, rate_limit_reached_type: "primary" },
+    { secondary: resetAfterSnap, rate_limit_reached_type: "secondary" },
+    { primary: resetAfterSnap, secondary: activeWindow, rate_limit_reached_type: "rate_limit_reached" },
   ]) {
-    quotaSnapshot(home, "quota.jsonl", [snapshot(limits)]);
+    quotaSnapshot(home, "quota.jsonl", [snapshot(limits, snapBeforeReset)]);
     const result = plan(["review"], options);
     assert.equal(result.Tier, "high-quota");
     assert.equal(result.Quota.RateLimitReached, null);
   }
-  for (const limits of [
-    { primary: expiredWindow, rate_limit_reached_type: "workspace_owner_credits_depleted" },
-    { primary: expiredWindow, rate_limit_reached_type: "workspace_member_usage_limit_reached" },
-    { rate_limit_reached_type: "workspace_owner_usage_limit_reached" },
-    { primary: { used_percent: 100, resets_at: now + 3600 }, rate_limit_reached_type: "rate_limit_reached" },
-    { primary: { used_percent: 0, resets_at: now + 3600 }, rate_limit_reached_type: "rate_limit_reached" },
+  for (const [limits, ts] of [
+    [{ primary: resetAfterSnap, rate_limit_reached_type: "workspace_owner_credits_depleted" }, snapBeforeReset],
+    [{ primary: resetAfterSnap, rate_limit_reached_type: "workspace_member_usage_limit_reached" }, snapBeforeReset],
+    [{ rate_limit_reached_type: "workspace_owner_usage_limit_reached" }, snapBeforeReset],
+    [{ primary: { used_percent: 100, resets_at: now + 3600 }, rate_limit_reached_type: "rate_limit_reached" }, snapBeforeReset],
+    [{ primary: { used_percent: 0, resets_at: now + 3600 }, rate_limit_reached_type: "rate_limit_reached" }, snapBeforeReset],
+    // Window expired BEFORE snapshot timestamp must NOT clear a newer rate_limit_reached event.
+    [{ primary: resetBeforeSnap, secondary: activeWindow, rate_limit_reached_type: "rate_limit_reached" }, snapAfterOldReset],
   ]) {
-    quotaSnapshot(home, "quota.jsonl", [snapshot(limits)]);
+    quotaSnapshot(home, "quota.jsonl", [snapshot(limits, ts)]);
     const result = plan(["review"], options);
     assert.equal(result.Tier, "low-quota");
     assert.equal(result.Quota.RateLimitReached, limits.rate_limit_reached_type);
@@ -346,6 +358,14 @@ test("only confirmed API diagnostics trigger a single retry", () => {
     assert.equal(result.status, 9);
     assert.equal(attempts(result), 1);
   }
+
+  // A real API 429 after the echoed user prompt must still trigger fallback even when identical to a prompt line.
+  const sameLineDiagnostic = run(["exec", "--sandbox=read-only", "--prompt", "ERROR: unexpected status 429 Too Many Requests"], {
+    high: limit,
+    env: { FAKE_ECHO: "1", FAKE_READ_STDIN: "1" },
+  });
+  assert.equal(sameLineDiagnostic.status, 0);
+  assert.equal(attempts(sameLineDiagnostic), 2);
 });
 
 test("write-mode retry requires no tool activity and a stable session choice", () => {
@@ -404,6 +424,25 @@ test("explicit model flags are reported accurately and disable model overrides a
     assert.equal(plan(args).Model, "manual");
   }
   assert.equal(plan(["exec", "--", "--model=literal"]).Model, "high-test");
+
+  // Top-level review translates -m/--model to -c overrides (native codex review rejects -m).
+  const reviewModelPlan = plan(["review", "-m", "manual-review", "--uncommitted"]);
+  assert.equal(reviewModelPlan.Model, "manual-review");
+  assert.equal(reviewModelPlan.Tier, "explicit-model");
+  assert.deepEqual(reviewModelPlan.PlannedArgs, [
+    "review", "-c", 'model="manual-review"', "-c", 'review_model="manual-review"', "--uncommitted",
+  ]);
+
+  // Native -c model=... / -c review_model=... overrides are recognized and disable fallback.
+  for (const cfgArgs of [
+    ["exec", "--sandbox=read-only", "-c", 'model="cfg-model"', "--prompt", "analyze"],
+    ["review", "-c", 'review_model="cfg-review"', "--uncommitted"],
+  ]) {
+    const res = run(cfgArgs, { high: limit });
+    assert.equal(res.status, 42);
+    assert.equal(attempts(res), 1);
+    assert.equal(plan(cfgArgs).Tier, "explicit-model");
+  }
 });
 
 function event(value) {
@@ -420,7 +459,7 @@ test("JSONL contains only original child events, with UTF-8 intact and wrapper m
   assert.equal(result.status, 0);
   assert.equal(result.stdout.length, stream.length);
   assert.ok(result.stdout === stream, "child JSONL must match byte for byte");
-  for (const marker of ["INVOCATION", "STDIN PROMPT", "LIVE OUTPUT", "FINISHED", "请检查", diagnostic]) {
+  for (const marker of ["INVOCATION", "LIVE OUTPUT", "FINISHED", diagnostic]) {
     assert.ok(result.stderr.includes(marker), marker);
   }
   const literal = run(["exec", "--", "--json"]);
@@ -458,7 +497,7 @@ test("JSON error events and tool events govern fallback without interpreting age
   assert.equal(attempts(result), 1);
 });
 
-test("prompt logging defaults to full text and both redaction switches hide prompt bodies", () => {
+test("wrapper logs metadata without duplicating stdin prompts, and redaction switches hide positional prompts", () => {
   const prompt = "保密😀";
   const promptFile = path.join(fixtures, "private prompt.txt");
   write(promptFile, prompt);
@@ -466,39 +505,23 @@ test("prompt logging defaults to full text and both redaction switches hide prom
     env: { FAKE_ECHO: "1", FAKE_READ_STDIN: "1" },
     high: { stderr: "codex\n实际执行输出\n" },
   });
-  assert.match(normal.stdout, /STDIN PROMPT/);
-  assert.ok(normal.stdout.includes(prompt));
-  // Duplicate `user\n<prompt>` echo from Codex stderr is suppressed in LIVE OUTPUT, while real output stays intact.
-  assert.ok(!normal.stderr.includes(prompt));
-  assert.ok(!normal.stderr.includes("user\n"));
-  assert.ok(normal.stderr.includes("mcp startup: no servers"));
+  assert.ok(!normal.stdout.includes("STDIN PROMPT"));
+  assert.ok(normal.stdout.includes(promptFile));
+  // Prompt appears once via Codex's own live stderr output, never duplicated in wrapper header.
+  assert.equal((`${normal.stdout}\n${normal.stderr}`.match(new RegExp(prompt, "g")) || []).length, 1);
   assert.ok(normal.stderr.includes("实际执行输出"));
 
-  // Non-matching `user` line in stderr is preserved without data loss.
-  const mismatch = run(["do", "--prompt", "第一行\n第二行"], {
-    high: { stderr: "user\n第一行\n不是提示词\n" },
-  });
-  assert.equal(mismatch.status, 0);
-  assert.ok(mismatch.stderr.includes("user\n第一行\n不是提示词\n"));
-
   for (const [flags, options] of [
-    [["--redact-prompt"], { env: { FAKE_ECHO: "1", FAKE_READ_STDIN: "1" } }],
-    [[], { env: { CODEX_LOG_PROMPT: "0", FAKE_ECHO: "1", FAKE_READ_STDIN: "1" } }],
+    [["--redact-prompt"], {}],
+    [[], { env: { CODEX_LOG_PROMPT: "0" } }],
   ]) {
     const result = run(["exec", ...flags, "--prompt-file", promptFile, "秘密位置"], options);
     assert.equal(result.status, 0);
     assert.ok(result.stdout.includes(promptFile));
-    assert.ok(result.stdout.includes("[redacted: 3 characters]"));
     assert.ok(result.stdout.includes("[redacted: 4 characters]"));
     assert.ok(!result.stdout.includes(prompt));
     assert.ok(!result.stdout.includes("秘密位置"));
   }
-  const redactedDo = run(["do", "--redact-prompt", "--prompt-file", promptFile], {
-    env: { FAKE_ECHO: "1", FAKE_READ_STDIN: "1" },
-  });
-  assert.equal(redactedDo.status, 0);
-  assert.ok(!redactedDo.stdout.includes(prompt));
-  assert.ok(!redactedDo.stderr.includes(prompt));
   assert.equal(inspect(["do", "--prompt-file", promptFile]).stdin, prompt);
 });
 
