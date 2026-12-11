@@ -452,6 +452,7 @@ test("explicit model flags are reported accurately and disable model overrides a
     assert.equal(plan(cfgArgs).Tier, "explicit-model");
   }
   assert.equal(plan(["review", "-m", "model-a", "-c", 'review_model="model-b"', "--uncommitted"]).Model, "model-b");
+  assert.equal(plan(["review", "-m", 'vendor\\model"1', "--uncommitted"]).Model, 'vendor\\model"1');
 });
 
 function event(value) {

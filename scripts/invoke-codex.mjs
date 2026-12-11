@@ -684,9 +684,15 @@ function scanLatestQuotaInFile(filePath) {
   return { ok: completed, record: completed ? best : null };
 }
 
+const QUOTA_CACHE_VERSION = 2;
+
+function isFullyQualifiedWindowsPath(value) {
+  return typeof value === "string" && /^(?:[a-zA-Z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(value);
+}
+
 function getPrivateCacheDir() {
   if (IS_WIN) {
-    const localAppData = process.env.LOCALAPPDATA && path.isAbsolute(process.env.LOCALAPPDATA)
+    const localAppData = isFullyQualifiedWindowsPath(process.env.LOCALAPPDATA)
       ? process.env.LOCALAPPDATA
       : path.join(os.homedir(), "AppData", "Local");
     return path.join(localAppData, "antigravity-codex");
@@ -707,7 +713,7 @@ function loadQuotaCache(cachePath) {
     const st = fs.lstatSync(cachePath);
     if (!st.isFile()) return {};
     const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-    if (parsed && parsed.version === 1 && parsed.files && typeof parsed.files === "object") {
+    if (parsed && parsed.version === QUOTA_CACHE_VERSION && parsed.files && typeof parsed.files === "object") {
       return parsed.files;
     }
   } catch {
@@ -722,7 +728,11 @@ function saveQuotaCache(cachePath, files) {
   const tmpPath = path.join(dir, `.quota-cache-${process.pid}-${nonce}.tmp`);
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, files }), { encoding: "utf8", flag: "wx", mode: 0o600 });
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify({ version: QUOTA_CACHE_VERSION, files }),
+      { encoding: "utf8", flag: "wx", mode: 0o600 }
+    );
     fs.renameSync(tmpPath, cachePath);
   } catch {
     try {
@@ -959,7 +969,14 @@ function buildEffectivePlan(mode, opts, passthrough) {
 
   const unquoteToml = (raw) => {
     const trimmed = raw.trim();
-    if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return trimmed.slice(1, -1);
+      }
+    }
+    if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
       return trimmed.slice(1, -1);
     }
     return trimmed;
@@ -967,23 +984,25 @@ function buildEffectivePlan(mode, opts, passthrough) {
   const effectiveConfigEntries = [];
   for (const arg of orderedArgs) {
     if (review && arg.name === "--model") {
-      effectiveConfigEntries.push(`model=${JSON.stringify(arg.value)}`, `review_model=${JSON.stringify(arg.value)}`);
+      effectiveConfigEntries.push({ key: "model", value: arg.value }, { key: "review_model", value: arg.value });
     } else if (arg.name === "--config") {
-      effectiveConfigEntries.push(arg.value);
+      const eq = arg.value.indexOf("=");
+      if (eq !== -1) {
+        effectiveConfigEntries.push({
+          key: arg.value.slice(0, eq).trim(),
+          value: unquoteToml(arg.value.slice(eq + 1)),
+        });
+      }
     }
   }
-  const parseConfigOverride = (keyPattern) => {
-    const match = effectiveConfigEntries.filter((entry) => keyPattern.test(entry.trim())).at(-1);
-    if (!match) return undefined;
-    return unquoteToml(match.split("=").slice(1).join("="));
-  };
+  const parseConfigOverride = (targetKey) => effectiveConfigEntries.filter((entry) => entry.key === targetKey).at(-1)?.value;
   const isReviewCommand = review || nativeSubcommand === "review";
   const explicitFlagModel = review ? undefined : args.filter((arg) => arg.name === "--model").at(-1)?.value;
   const configuredModel = isReviewCommand
-    ? (parseConfigOverride(/^review_model\s*=/) ?? parseConfigOverride(/^model\s*=/))
-    : parseConfigOverride(/^model\s*=/);
+    ? (parseConfigOverride("review_model") ?? parseConfigOverride("model"))
+    : parseConfigOverride("model");
   const explicitModel = explicitFlagModel ?? configuredModel;
-  const configuredEffort = parseConfigOverride(/^model_reasoning_effort\s*=/);
+  const configuredEffort = parseConfigOverride("model_reasoning_effort");
   const json = args.some((arg) => arg.name === "--json");
   if (review && json) {
     throw new Error("--json is not supported by top-level codex review; use exec --json or exec review --json instead.");
