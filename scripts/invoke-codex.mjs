@@ -600,21 +600,33 @@ function scanLatestQuotaInFile(filePath) {
     return { ok: false, record: null };
   }
   const chunkSize = 64 * 1024;
-  const maxTrackedLineBytes = 256 * 1024;
+  const maxTrackedLineBytes = 1024 * 1024;
   const buffer = Buffer.allocUnsafe(chunkSize);
   const decoder = new StringDecoder("utf8");
   let pendingChunks = [];
   let pendingLen = 0;
   let pendingHasRateLimits = false;
+  let pendingTail = "";
   let skipLine = false;
   let best = null;
   let completed = false;
 
+  const hasRateLimitsToken = (segment) => {
+    if (pendingHasRateLimits) return true;
+    const combined = pendingTail + segment;
+    pendingTail = combined.slice(-16);
+    if (combined.includes('"rate_limits"')) {
+      pendingHasRateLimits = true;
+      return true;
+    }
+    return false;
+  };
+
   const finishLine = (tailSegment) => {
     if (!skipLine) {
       if (tailSegment) {
+        hasRateLimitsToken(tailSegment);
         pendingChunks.push(tailSegment);
-        if (!pendingHasRateLimits && tailSegment.includes('"rate_limits"')) pendingHasRateLimits = true;
       }
       if (pendingHasRateLimits && pendingChunks.length > 0) {
         const line = pendingChunks.length === 1 ? pendingChunks[0] : pendingChunks.join("");
@@ -625,12 +637,13 @@ function scanLatestQuotaInFile(filePath) {
     pendingChunks = [];
     pendingLen = 0;
     pendingHasRateLimits = false;
+    pendingTail = "";
     skipLine = false;
   };
 
   const appendPartial = (segment) => {
     if (!segment || skipLine) return;
-    if (!pendingHasRateLimits && segment.includes('"rate_limits"')) pendingHasRateLimits = true;
+    hasRateLimitsToken(segment);
     pendingLen += segment.length;
     if (!pendingHasRateLimits && pendingLen > maxTrackedLineBytes) {
       pendingChunks = [];
@@ -673,10 +686,14 @@ function scanLatestQuotaInFile(filePath) {
 
 function getPrivateCacheDir() {
   if (IS_WIN) {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const localAppData = process.env.LOCALAPPDATA && path.isAbsolute(process.env.LOCALAPPDATA)
+      ? process.env.LOCALAPPDATA
+      : path.join(os.homedir(), "AppData", "Local");
     return path.join(localAppData, "antigravity-codex");
   }
-  const xdgCache = process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
+  const xdgCache = process.env.XDG_CACHE_HOME && path.isAbsolute(process.env.XDG_CACHE_HOME)
+    ? process.env.XDG_CACHE_HOME
+    : path.join(os.homedir(), ".cache");
   return path.join(xdgCache, "antigravity-codex");
 }
 
@@ -947,13 +964,21 @@ function buildEffectivePlan(mode, opts, passthrough) {
     }
     return trimmed;
   };
+  const effectiveConfigEntries = [];
+  for (const arg of orderedArgs) {
+    if (review && arg.name === "--model") {
+      effectiveConfigEntries.push(`model=${JSON.stringify(arg.value)}`, `review_model=${JSON.stringify(arg.value)}`);
+    } else if (arg.name === "--config") {
+      effectiveConfigEntries.push(arg.value);
+    }
+  }
   const parseConfigOverride = (keyPattern) => {
-    const match = args.filter((arg) => arg.name === "--config" && keyPattern.test(arg.value)).at(-1);
+    const match = effectiveConfigEntries.filter((entry) => keyPattern.test(entry.trim())).at(-1);
     if (!match) return undefined;
-    return unquoteToml(match.value.split("=").slice(1).join("="));
+    return unquoteToml(match.split("=").slice(1).join("="));
   };
   const isReviewCommand = review || nativeSubcommand === "review";
-  const explicitFlagModel = args.filter((arg) => arg.name === "--model").at(-1)?.value;
+  const explicitFlagModel = review ? undefined : args.filter((arg) => arg.name === "--model").at(-1)?.value;
   const configuredModel = isReviewCommand
     ? (parseConfigOverride(/^review_model\s*=/) ?? parseConfigOverride(/^model\s*=/))
     : parseConfigOverride(/^model\s*=/);
@@ -1008,10 +1033,14 @@ function hasLimitMessage(value) {
 
 function outputSignals(plan) {
   const signals = { rateLimited: false, sideEffects: false };
-  const prompts = [plan.stdinPrompt, ...plan.positionalPrompts].filter((text) => text !== null);
-  const expectedPromptLines = prompts.length > 0
-    ? prompts.join("\n").replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n").map((line) => line.trim())
-    : [];
+  const splitLines = (text) => text.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n").map((line) => line.trim());
+  const posLines = plan.positionalPrompts.flatMap(splitLines);
+  const stdinLines = plan.stdinPrompt !== null ? splitLines(plan.stdinPrompt) : [];
+  const expectedPromptLines = posLines.length > 0 && stdinLines.length > 0
+    ? [...posLines, "<stdin>", ...stdinLines, "</stdin>"]
+    : posLines.length > 0
+      ? posLines
+      : stdinLines;
   let inPromptEcho = false;
   let echoIdx = 0;
 

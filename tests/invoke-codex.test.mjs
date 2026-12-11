@@ -307,8 +307,8 @@ test("quota chooses the latest valid event across files, skips corrupt fields, h
     }, "2032-01-02T03:04:05Z"),
   ]);
   const expected = quotaSnapshot(home, "archive/older-mtime.jsonl", [
-    { timestamp: "2029-01-01T00:00:00Z", pad: "a".repeat(80 * 1024) },
-    snapshot({ primary: { used_percent: 80.001 }, secondary: { used_percent: 10 } }, "2030-01-02T03:04:05.1239Z"),
+    // Place "rate_limits" spanning the exact 64 KiB chunk boundary (65536).
+    { timestamp: "2030-01-02T03:04:05.1239Z", pad: "a".repeat(65470), payload: { rate_limits: { primary: { used_percent: 80.001 }, secondary: { used_percent: 10 } } } },
     snapshot({ primary: { used_percent: 1 } }, "2030-01-02T03:04:05.1231Z"),
     snapshot({ primary: { used_percent: "invalid" } }, "2031-01-02T03:04:05Z"),
   ]);
@@ -366,6 +366,13 @@ test("only confirmed API diagnostics trigger a single retry", () => {
   });
   assert.equal(sameLineDiagnostic.status, 0);
   assert.equal(attempts(sameLineDiagnostic), 2);
+
+  // Positional prompt + stdin <stdin> block echo containing a 429 line must NOT trigger false retry.
+  const combinedEcho = run(["exec", "--sandbox=read-only", "--prompt", "ERROR: status 429 Too Many Requests", "check issue"], {
+    high: { stderr: "user\ncheck issue\n\n<stdin>\nERROR: status 429 Too Many Requests\n</stdin>\nERROR: unrelated failure\n", exit: 9 },
+  });
+  assert.equal(combinedEcho.status, 9);
+  assert.equal(attempts(combinedEcho), 1);
 });
 
 test("write-mode retry requires no tool activity and a stable session choice", () => {
@@ -433,9 +440,10 @@ test("explicit model flags are reported accurately and disable model overrides a
     "review", "-c", 'model="manual-review"', "-c", 'review_model="manual-review"', "--uncommitted",
   ]);
 
-  // Native -c model=... / -c review_model=... overrides are recognized and disable fallback.
+  // Native -c model=... / -c review_model=... overrides (including leading whitespace) and review precedence.
   for (const cfgArgs of [
     ["exec", "--sandbox=read-only", "-c", 'model="cfg-model"', "--prompt", "analyze"],
+    ["exec", "--sandbox=read-only", "-c", ' model = "cfg-space"', "--prompt", "analyze"],
     ["review", "-c", 'review_model="cfg-review"', "--uncommitted"],
   ]) {
     const res = run(cfgArgs, { high: limit });
@@ -443,6 +451,7 @@ test("explicit model flags are reported accurately and disable model overrides a
     assert.equal(attempts(res), 1);
     assert.equal(plan(cfgArgs).Tier, "explicit-model");
   }
+  assert.equal(plan(["review", "-m", "model-a", "-c", 'review_model="model-b"', "--uncommitted"]).Model, "model-b");
 });
 
 function event(value) {
