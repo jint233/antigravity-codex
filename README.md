@@ -28,20 +28,36 @@ Provides two focused skills backed by a single quota-aware Node.js runner:
 
 ## Installation
 
-### Option 1: Clone and install with Antigravity CLI (Recommended)
+### Option 1: Clone into Global Antigravity Plugins Directory (Recommended)
 
-`agy plugin install` requires a local directory path.
+Works reliably on Windows, macOS, and Linux, and makes updates a single `git pull`:
+
+```bash
+# macOS / Linux (bash / zsh)
+git clone https://github.com/jint233/antigravity-codex.git ~/.gemini/config/plugins/antigravity-codex
+```
+
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/jint233/antigravity-codex.git "$HOME\.gemini\config\plugins\antigravity-codex"
+```
+
+To update later:
+
+```bash
+git -C ~/.gemini/config/plugins/antigravity-codex pull
+```
+
+### Option 2: Clone and Install with Antigravity CLI
+
+`agy plugin install` requires a local directory path:
 
 ```bash
 git clone https://github.com/jint233/antigravity-codex.git
 agy plugin install ./antigravity-codex
 ```
 
-### Option 2: Clone into Global Antigravity Plugins Directory
-
-```bash
-git clone https://github.com/jint233/antigravity-codex.git ~/.gemini/config/plugins/antigravity-codex
-```
+> **Windows note**: If `agy plugin install` fails with `rename .../.install-.../plugin ... Access is denied` while Antigravity is running (directory handle contention on `plugins/`), use **Option 1** instead or close Antigravity before running `agy plugin install`.
 
 ### Option 3: Share Inside a Project Repository
 

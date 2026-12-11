@@ -28,7 +28,27 @@
 
 ## 安装方式
 
-### 方式 1：Clone 后通过 Antigravity CLI 安装（推荐）
+### 方式 1：直接 Clone 到全局 Antigravity 插件目录（推荐）
+
+在 Windows / macOS / Linux 上最稳定，后续更新只需一行 `git pull`：
+
+```bash
+# macOS / Linux (bash / zsh)
+git clone https://github.com/jint233/antigravity-codex.git ~/.gemini/config/plugins/antigravity-codex
+```
+
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/jint233/antigravity-codex.git "$HOME\.gemini\config\plugins\antigravity-codex"
+```
+
+后续更新插件：
+
+```bash
+git -C ~/.gemini/config/plugins/antigravity-codex pull
+```
+
+### 方式 2：Clone 后通过 Antigravity CLI 安装
 
 `agy plugin install` 需要传入本地目录路径：
 
@@ -37,11 +57,7 @@ git clone https://github.com/jint233/antigravity-codex.git
 agy plugin install ./antigravity-codex
 ```
 
-### 方式 2：直接 Clone 到全局 Antigravity 插件目录
-
-```bash
-git clone https://github.com/jint233/antigravity-codex.git ~/.gemini/config/plugins/antigravity-codex
-```
+> **Windows 提示**：若在 Antigravity 运行期间执行 `agy plugin install` 遇到 `rename .../.install-.../plugin ... Access is denied`（插件目录句柄占用导致重命名失败），建议直接使用**方式 1**，或先关闭 Antigravity 再执行 `agy plugin install`。
 
 ### 方式 3：随项目仓库与团队共享
 
