@@ -953,28 +953,125 @@ function outputSignals(plan) {
     }
   }
 
+  const expectedEchoLines = !plan.json && plan.stdinPrompt !== null && plan.positionalPrompts.length === 0
+    ? plan.stdinPrompt.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n")
+    : [];
+  const suppressStderrEcho = expectedEchoLines.length > 0 && !(expectedEchoLines.length === 1 && expectedEchoLines[0] === "");
+
   function watch(input, output, stderr) {
     const decoder = new StringDecoder("utf8");
+    const filterEcho = stderr && suppressStderrEcho;
     let partial = "";
     let oversized = false;
-    function forward(text, final = false) {
-      if (text && !output.write(text) && !final) {
+    let echoState = filterEcho ? "idle" : "done";
+    let buffered = [];
+    let matchIdx = 0;
+
+    function writeOut(chunk, final = false) {
+      if (chunk && !output.write(chunk) && !final) {
         input.pause();
         output.once("drain", () => input.resume());
       }
+    }
+
+    function flushBuffered(final = false) {
+      for (const line of buffered) {
+        inspectLine(line, stderr);
+        writeOut(line, final);
+      }
+      buffered = [];
+    }
+
+    function emitFilteredLine(rawLine, withNewline, final = false) {
+      const rendered = withNewline ? `${rawLine}\n` : rawLine;
+      if (echoState === "trim_trailing_blank") {
+        echoState = "done";
+        if (withNewline && stripVTControlCharacters(rawLine).replace(/\r$/, "") === "") {
+          return;
+        }
+      }
+      if (echoState === "idle") {
+        if (withNewline && stripVTControlCharacters(rawLine).trim() === "user") {
+          echoState = "matching";
+          buffered = [rendered];
+          matchIdx = 0;
+          return;
+        }
+        inspectLine(rawLine, stderr);
+        writeOut(rendered, final);
+        return;
+      }
+      if (echoState === "matching") {
+        const normalized = stripVTControlCharacters(rawLine).replace(/\r$/, "");
+        if (normalized === expectedEchoLines[matchIdx]) {
+          buffered.push(rendered);
+          matchIdx++;
+          if (matchIdx === expectedEchoLines.length) {
+            buffered = [];
+            echoState = "trim_trailing_blank";
+          }
+          return;
+        }
+        echoState = "done";
+        flushBuffered(final);
+      }
+      inspectLine(rawLine, stderr);
+      writeOut(rendered, final);
+    }
+
+    function forward(text, final = false) {
+      if (!filterEcho) {
+        writeOut(text, final);
+        const lines = (partial + text).split("\n");
+        partial = lines.pop();
+        for (const line of lines) {
+          if (!oversized) inspectLine(line, stderr);
+          oversized = false;
+        }
+        if (partial.length > 64 * 1024) {
+          // A truncated event cannot establish that no tool ran.
+          signals.sideEffects = true;
+          partial = "";
+          oversized = true;
+        }
+        if (final && !oversized) inspectLine(partial, stderr);
+        return;
+      }
+
       const lines = (partial + text).split("\n");
       partial = lines.pop();
       for (const line of lines) {
-        if (!oversized) inspectLine(line, stderr);
-        oversized = false;
+        if (oversized) {
+          writeOut(`${line}\n`, final);
+          oversized = false;
+        } else {
+          emitFilteredLine(line, true, final);
+        }
       }
       if (partial.length > 64 * 1024) {
         // A truncated event cannot establish that no tool ran.
         signals.sideEffects = true;
+        if (echoState === "matching") {
+          echoState = "done";
+          flushBuffered(final);
+        } else if (echoState === "trim_trailing_blank") {
+          echoState = "done";
+        }
+        writeOut(partial, final);
         partial = "";
         oversized = true;
       }
-      if (final && !oversized) inspectLine(partial, stderr);
+      if (final) {
+        if (partial) {
+          if (oversized) writeOut(partial, true);
+          else emitFilteredLine(partial, false, true);
+          partial = "";
+        }
+        if (echoState === "matching") {
+          echoState = "done";
+          flushBuffered(true);
+        }
+      }
     }
     input.on("data", (buffer) => forward(decoder.write(buffer)));
     input.on("end", () => forward(decoder.end(), true));

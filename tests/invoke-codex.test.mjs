@@ -462,12 +462,28 @@ test("prompt logging defaults to full text and both redaction switches hide prom
   const prompt = "保密😀";
   const promptFile = path.join(fixtures, "private prompt.txt");
   write(promptFile, prompt);
-  const normal = run(["do", "--prompt-file", promptFile]);
+  const normal = run(["do", "--prompt-file", promptFile], {
+    env: { FAKE_ECHO: "1", FAKE_READ_STDIN: "1" },
+    high: { stderr: "codex\n实际执行输出\n" },
+  });
   assert.match(normal.stdout, /STDIN PROMPT/);
   assert.ok(normal.stdout.includes(prompt));
+  // Duplicate `user\n<prompt>` echo from Codex stderr is suppressed in LIVE OUTPUT, while real output stays intact.
+  assert.ok(!normal.stderr.includes(prompt));
+  assert.ok(!normal.stderr.includes("user\n"));
+  assert.ok(normal.stderr.includes("mcp startup: no servers"));
+  assert.ok(normal.stderr.includes("实际执行输出"));
+
+  // Non-matching `user` line in stderr is preserved without data loss.
+  const mismatch = run(["do", "--prompt", "第一行\n第二行"], {
+    high: { stderr: "user\n第一行\n不是提示词\n" },
+  });
+  assert.equal(mismatch.status, 0);
+  assert.ok(mismatch.stderr.includes("user\n第一行\n不是提示词\n"));
+
   for (const [flags, options] of [
-    [["--redact-prompt"], {}],
-    [[], { env: { CODEX_LOG_PROMPT: "0" } }],
+    [["--redact-prompt"], { env: { FAKE_ECHO: "1", FAKE_READ_STDIN: "1" } }],
+    [[], { env: { CODEX_LOG_PROMPT: "0", FAKE_ECHO: "1", FAKE_READ_STDIN: "1" } }],
   ]) {
     const result = run(["exec", ...flags, "--prompt-file", promptFile, "秘密位置"], options);
     assert.equal(result.status, 0);
@@ -477,6 +493,12 @@ test("prompt logging defaults to full text and both redaction switches hide prom
     assert.ok(!result.stdout.includes(prompt));
     assert.ok(!result.stdout.includes("秘密位置"));
   }
+  const redactedDo = run(["do", "--redact-prompt", "--prompt-file", promptFile], {
+    env: { FAKE_ECHO: "1", FAKE_READ_STDIN: "1" },
+  });
+  assert.equal(redactedDo.status, 0);
+  assert.ok(!redactedDo.stdout.includes(prompt));
+  assert.ok(!redactedDo.stderr.includes(prompt));
   assert.equal(inspect(["do", "--prompt-file", promptFile]).stdin, prompt);
 });
 
