@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-codex",
+  "displayName": "Antigravity Codex",
+  "version": "1.0.0",
+  "homepage": "https://github.com/jint233/antigravity-codex",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jint233/antigravity-codex.git"
+  },
+  "description": "Cross-platform OpenAI Codex CLI integration for Antigravity: quota-aware non-interactive code review (/codex-review) and task delegation (/codex-do) with full background execution logging.",
+  "suggestedPrompts": [
+    "/codex-review Review my uncommitted changes and verify each finding",
+    "/codex-do Refactor this module and add unit tests, then verify the diff",
+    "/codex-do Analyze the root cause of this bug in read-only mode"
+  ]
+}
